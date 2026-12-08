@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>会议纪要智能生成与待办提取系统</title>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div id="app" v-cloak>
+    <template v-if="!loggedIn">
+      <div class="login-page">
+        <form class="login-card" @submit.prevent="login">
+          <div class="login-logo">纪</div>
+          <h2>会议纪要智能生成系统</h2>
+          <p class="login-subtitle">请使用分配的项目账号登录，越权操作将被记录并告警。</p>
+
+          <label>用户名</label>
+          <input v-model="loginForm.username" autocomplete="username" placeholder="请输入用户名" />
+          <label>密码</label>
+          <input v-model="loginForm.password" type="password" autocomplete="current-password" placeholder="请输入密码" />
+          <p v-if="loginError" class="login-error">{{ loginError }}</p>
+          <button type="submit" class="primary wide-btn" :disabled="loading">{{ loading ? '登录中…' : '登录' }}</button>
+          <p class="login-secure">所有操作按登录身份隔离，记录人本人才能修改自己的会议记录。</p>
+        </form>
+        <div class="demo-accounts">
+          <small>演示账号（首次启动默认，可在“账号管理”中删除）</small>
+          <small>组织者 organizer / Org@123456</small>
+          <small>参会人 zhangsan / Zhang@123456</small>
+          <small>参会人 lisi / Li@123456</small>
+        </div>
+      </div>
+    </template>
+
+    <template v-else>
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">纪</div>
+        <div>
+          <h1>会议纪要智能生成系统</h1>
+          <p>非结构化记录 → 结构化纪要 → 人工复核归档</p>
+        </div>
+      </div>
+      <div class="account">
+        <span class="account-name">{{ actor.name }}</span>
+        <span class="role-badge" :class="actor.role === 'organizer' ? 'role-organizer' : 'role-attendee'">
+          {{ roleLabel }}
+        </span>
+        <button v-if="canEdit" class="small risk-bell" @click="view = 'risk'; loadRisks()">
+          风险警报<span v-if="riskOpenCount" class="risk-count">{{ riskOpenCount }}</span>
+        </button>
+        <button class="small" @click="logout">退出登录</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <nav class="tabs">
+        <button :class="['tab', { active: view === 'meetings' }]" @click="view = 'meetings'">会议记录管理</button>
+        <button :class="['tab', { active: view === 'report' }]" @click="view = 'report'">纪要报告面板</button>
+        <button :class="['tab', { active: view === 'knowledge' }]" @click="view = 'knowledge'; loadKnowledge()">知识库管理</button>
+        <button v-if="canEdit" :class="['tab', { active: view === 'stats' }]" @click="view = 'stats'; loadStats()">统计看板</button>
+        <button v-if="canEdit" :class="['tab', { active: view === 'op-logs' }]" @click="view = 'op-logs'; loadOpLogs()">操作日志</button>
+        <button v-if="canEdit" :class="['tab', { active: view === 'risk' }]" @click="view = 'risk'; loadRisks()">风险警报</button>
+        <button v-if="canEdit" :class="['tab', { active: view === 'accounts' }]" @click="view = 'accounts'; loadUsers()">账号管理</button>
+        <span v-if="loading" class="loading-text">处理中，请稍候…</span>
+      </nav>
+
+      <div v-if="riskNotice" class="risk-banner">
+        <strong>风险警报</strong>
+        <span>{{ riskNotice }}</span>
+        <button class="small" @click="view = 'risk'; loadRisks(); riskNotice = ''">查看风险页</button>
+        <button class="small" @click="riskNotice = ''">关闭</button>
+      </div>
+
+      <section v-show="view === 'meetings'" class="view">
+        <div class="panel-grid">
+          <form v-if="canCreate" class="card form-card" @submit.prevent="saveMeeting">
+            <div class="card-head">
+              <div>
+                <h2>{{ editingId ? '编辑会议记录' : '录入会议原始记录' }}</h2>
+                <p>记录人身份以登录账号为准；只有记录人本人可修改、删除与发起生成。</p>
+              </div>
+              <span v-if="editingId" class="tag">编辑中</span>
+            </div>
+
+            <label>会议主题 <em>*</em></label>
+            <input v-model="form.title" maxlength="200" placeholder="例如：产品双周例会" />
+
+            <label>会议类型</label>
+            <input v-model="form.meeting_type" list="meeting-types" placeholder="例如：评审会" />
+            <datalist id="meeting-types">
+              <option value="项目例会"></option>
+              <option value="评审会"></option>
+              <option value="复盘会"></option>
+              <option value="晨会"></option>
+              <option value="需求讨论会"></option>
+            </datalist>
+
+            <label>会议日期</label>
+            <input type="date" v-model="form.meeting_date" />
+
+            <label>会议地点</label>
+            <input v-model="form.location" maxlength="100" placeholder="例如：3楼会议室A / 线上会议" />
+
+            <label>参会人</label>
+            <input v-model="form.attendees" maxlength="500" placeholder="多人用顿号分隔，例如：张三、李四" />
+
+            <label>记录负责人</label>
+            <input v-model="form.recorder" maxlength="50" placeholder="记录人姓名" />
+
+            <label>原始记录 <em>*</em></label>
+            <textarea v-model="form.raw_note" rows="11" placeholder="粘贴非结构化会议记录，可包含讨论、决议、待办、负责人与截止时间。手机号、邮箱、证件号将在发送模型前自动打码。"></textarea>
+
+            <div class="form-actions">
+              <button type="submit" class="primary">{{ editingId ? '保存修改' : '创建记录' }}</button>
+              <button type="button" v-if="editingId" @click="resetForm">取消编辑</button>
+            </div>
+          </form>
+
+          <aside v-else class="card readonly-card">
+            <h2>只读视图</h2>
+            <p>当前账号未登录或不是该会议记录人。参会人仅可查看本人录入的会议与纪要，不能查看、修改他人记录；组织者可查看全部并复核兜底，但不能代改内容。</p>
+            <div class="readonly-tip">如需完整操作请使用记录人本人账号登录。</div>
+          </aside>
+
+          <section class="card list-card">
+            <div class="card-head">
+              <div>
+                <h2>会议记录列表</h2>
+                <p>共 {{ meetings.length }} 条记录</p>
+              </div>
+              <button v-if="canCreate" @click="resetForm; view = 'meetings'">新建记录</button>
+            </div>
+
+            <div class="filter-bar">
+              <input v-model="filters.keyword" @keyup.enter="loadMeetings" placeholder="搜索主题、记录负责人或原文关键词" />
+              <select v-model="filters.meeting_type" @change="loadMeetings">
+                <option value="">全部类型</option>
+                <option v-for="type in meetingTypeOptions" :key="type" :value="type">{{ type }}</option>
+              </select>
+              <input type="date" v-model="filters.meeting_date" @change="loadMeetings" aria-label="会议日期" />
+              <select v-model="filters.minute_status" @change="loadMeetings">
+                <option value="">全部纪要状态</option>
+                <option value="未生成">未生成</option>
+                <option value="已生成">已生成</option>
+                <option value="分析失败待人工处理">分析失败待人工处理</option>
+              </select>
+              <select v-model="filters.review_action" @change="loadMeetings">
+                <option value="">全部复核状态</option>
+                <option value="unreviewed">未复核</option>
+                <option value="adopted">已采纳</option>
+                <option value="rejected">不采纳</option>
+                <option value="pending">暂不处理</option>
+              </select>
+              <button class="small" @click="loadMeetings">查询</button>
+              <button class="small" @click="resetFilters">重置</button>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>会议主题</th>
+                    <th>会议类型</th>
+                    <th>时间 / 地点</th>
+                    <th>记录负责人</th>
+                    <th>纪要状态</th>
+                    <th>工作流</th>
+                    <th>人工复核</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="meeting in meetings" :key="meeting.id">
+                    <td>
+                      <strong>{{ meeting.title }}</strong>
+                      <small v-if="canEdit">{{ short(meeting.raw_note, 56) }}</small>
+                    </td>
+                    <td>{{ meeting.meeting_type || '未分类' }}</td>
+                    <td>
+                      <strong>{{ meeting.meeting_date || '未填写日期' }}</strong>
+                      <small>{{ meeting.location || '地点未填写' }}</small>
+                      <small v-if="meeting.attendees">参会：{{ meeting.attendees }}</small>
+                    </td>
+                    <td>
+                      {{ meeting.recorder || '未填写' }}
+                      <small v-if="meeting.recorder_id === actor.id" class="tag">本人</small>
+                    </td>
+                    <td>
+                      <span class="status-badge" :class="statusClass(meeting.minute_status)">{{ meeting.minute_status }}</span>
+                      <small v-if="meeting.degraded_reason" class="reason-line">{{ short(meeting.degraded_reason, 48) }}</small>
+                    </td>
+                    <td>
+                      <span class="workflow-badge" :class="workflowClass(meeting.workflow_status)">
+                        {{ workflowLabel(meeting.workflow_status) }}
+                      </span>
+                    </td>
+                    <td>
+                      <span class="review-badge" :class="reviewClass(meeting.review_action)">
+                        {{ reviewLabel(meeting.review_action) }}
+                      </span>
+                      <small v-if="meeting.reviewer_label" class="reason-line">{{ meeting.reviewer_label }}</small>
+                      <small v-if="meeting.reviewer_role === 'organizer_proxy' && meeting.review_action !== 'adopted' && canModify(meeting)" class="review-feedback-tag">待你修改</small>
+                    </td>
+                    <td class="actions">
+                      <button v-if="canModify(meeting)" class="link" @click="editMeeting(meeting)">查看 / 编辑</button>
+                      <button v-if="meeting.latest_minute_id" class="link" @click="openMinute(meeting.latest_minute_id)">查看纪要</button>
+                      <button v-if="canModify(meeting)" class="primary small" :disabled="loading" @click="generate(meeting)">
+                        {{ meeting.minute_status === '未生成' ? '发起AI生成' : '重新生成' }}
+                      </button>
+                      <button v-if="canModify(meeting)" class="danger link" @click="removeMeeting(meeting)">删除</button>
+                      <span v-if="!canModify(meeting)" class="readonly-inline">非本人记录，只读</span>
+                    </td>
+                  </tr>
+                  <tr v-if="!meetings.length">
+                    <td colspan="6" class="empty">暂无可查看的会议记录。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section v-show="view === 'report'" class="view report-view">
+        <div v-if="!currentMinute && !degraded" class="card empty-card">
+          <h2>尚未选择纪要</h2>
+          <p>请在“会议记录管理”中点击“查看纪要”，或发起 AI 生成。</p>
+          <button @click="view = 'meetings'">返回会议记录</button>
+        </div>
+
+        <div v-if="degraded" class="card degraded-card">
+          <div class="degraded-mark">!</div>
+          <h2>分析失败，待人工处理</h2>
+          <p class="reason">失败原因：{{ degraded.reason }}</p>
+          <p class="hint">本次未生成任何纪要内容，运行记录已标记为 degraded，可直接重试。</p>
+          <div class="form-actions">
+            <button v-if="canModify(degraded.meeting)" class="primary" :disabled="loading" @click="generate(degraded.meeting)">重新生成</button>
+            <button @click="view = 'meetings'">返回列表</button>
+          </div>
+        </div>
+
+        <template v-if="currentMinute">
+          <div class="report-head">
+            <div>
+              <h2>{{ currentMinute.meeting_title }}</h2>
+              <p>纪要编号 #{{ currentMinute.id }} · 生成时间 {{ formatTime(currentMinute.created_at) }}</p>
+            </div>
+            <div class="head-right">
+              <div class="head-badges">
+                <span class="need-review">需人工复核</span>
+                <span class="review-badge" :class="reviewClass(currentMinute.review_action)">
+                  {{ reviewLabel(currentMinute.review_action) }}
+                </span>
+              </div>
+              <div class="head-actions">
+                <select v-model="exportFormat" aria-label="导出格式">
+                  <option value="docx">Word</option>
+                  <option value="pdf">PDF</option>
+                  <option value="md">Markdown</option>
+                  <option value="csv">CSV</option>
+                </select>
+                <button class="small" :disabled="loading" @click="exportMinute">导出纪要</button>
+                <button class="small" :disabled="loading || !kbReport" @click="exportKbReport">导出报告</button>
+                <button class="small" :disabled="loading" @click="openVersionModal">历史版本</button>
+              </div>
+            </div>
+          </div>
+
+          <section class="card">
+            <h3>会议摘要</h3>
+            <p class="summary">{{ currentMinute.summary }}</p>
+          </section>
+
+          <div class="report-grid">
+            <section class="card">
+              <h3>议题</h3>
+              <ol class="dot-list">
+                <li v-for="(topic, index) in currentMinute.topics" :key="'topic-' + index">{{ topic }}</li>
+              </ol>
+            </section>
+            <section class="card">
+              <h3>风险与待确认事项</h3>
+              <ul class="dot-list">
+                <li v-for="(risk, index) in currentMinute.risks" :key="'risk-' + index">{{ risk }}</li>
+                <li v-if="!currentMinute.risks.length">暂无明确风险事项。</li>
+              </ul>
+            </section>
+          </div>
+
+          <section class="card">
+            <h3>决议</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th style="width: 54%;">决议内容</th><th>原文依据</th></tr></thead>
+                <tbody>
+                  <tr v-for="(decision, index) in currentMinute.decisions" :key="'decision-' + index">
+                    <td>{{ decision.content }}</td>
+                    <td class="evidence">{{ decision.evidence }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card">
+            <h3>待办</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>任务</th><th>负责人</th><th>截止时间</th><th>原文依据</th><th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in currentMinute.action_items" :key="'action-' + (item.id || item.task)">
+                    <td>{{ item.task }}</td>
+                    <td><span class="owner">{{ item.owner }}</span></td>
+                    <td>{{ item.deadline }}</td>
+                    <td class="evidence">{{ item.evidence }}</td>
+                    <td>
+                      <select
+                        v-if="isCurrentRecorder && item.id"
+                        :value="item.status || 'pending'"
+                        class="todo-status-select"
+                        :class="todoClass(item.status)"
+                        @change="updateTodoStatus(item, $event.target.value)"
+                      >
+                        <option value="pending">待确认</option>
+                        <option value="in_progress">进行中</option>
+                        <option value="done">已完成</option>
+                        <option value="overdue">已逾期</option>
+                      </select>
+                      <span v-else class="todo-status-badge" :class="todoClass(item.status)">
+                        {{ todoLabel(item.status) }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <div class="report-grid">
+            <section class="card">
+              <h3>知识库参考</h3>
+              <div class="kb-list">
+                <div v-for="(hit, index) in currentMinute.knowledge_base_hits" :key="'kb-' + index" class="kb-item">
+                  <div class="kb-title">
+                    <strong>{{ hit.title }}</strong>
+                    <span v-if="hit.forced" class="tag">强制引用</span>
+                  </div>
+                  <small>{{ hit.category }} · 相关度 {{ hit.score }}</small>
+                  <p>{{ hit.content }}</p>
+                </div>
+                <p v-if="!currentMinute.knowledge_base_hits.length">本次未命中知识库条目。</p>
+              </div>
+            </section>
+
+            <section class="card">
+              <h3>逐项结论摘要</h3>
+              <ol class="dot-list compact">
+                <li v-for="(result, index) in currentMinute.per_item_results" :key="'per-' + index">
+                  <span class="per-item">{{ short(result.item, 70) }}</span>
+                  <em>{{ result.result }}</em>
+                </li>
+              </ol>
+              <button class="wide-btn" @click="showModal = true">查看完整逐项结论</button>
+            </section>
+          </div>
+
+          <section class="card kb-report-card">
+            <div class="card-head">
+              <div>
+                <h3>知识库对照报告</h3>
+                <p>按知识库全部条目逐条对照纪要，结论仅供参考，需人工复核。</p>
+              </div>
+              <button v-if="canModify(currentMinute)" class="primary small" :disabled="loading" @click="generateKbReport">
+                {{ kbReport ? '重新生成' : '生成对照报告' }}
+              </button>
+            </div>
+
+            <p v-if="kbReportError" class="kb-error">分析失败，待人工处理：{{ kbReportError }}</p>
+
+            <template v-if="kbReport">
+              <p class="summary">{{ kbReport.summary }}</p>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>知识库条目</th><th>对照状态</th><th>依据片段</th><th>复核建议</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(item, index) in kbReport.items" :key="'kbr-' + index">
+                      <td>
+                        <strong>{{ item.title }}</strong>
+                        <small>{{ item.category }} · {{ item.id }}</small>
+                      </td>
+                      <td><span class="kb-status" :class="item.status">{{ item.status }}</span></td>
+                      <td class="evidence">{{ short(item.evidence, 90) }}</td>
+                      <td class="evidence">{{ item.suggestion }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <small class="report-time">生成时间：{{ formatTime(kbReport.created_at) }}<span v-if="kbReport.mode"> · 模式：{{ kbReport.mode }}</span></small>
+            </template>
+            <p v-else-if="!kbReportError" class="hint">尚未生成对照报告。生成后将展示每条规范的符合情况、依据片段与复核建议。</p>
+          </section>
+
+          <section v-if="canSubmitReview" class="card submit-card">
+            <div class="card-head">
+              <div>
+                <h3>提交复核</h3>
+                <p>当前状态：{{ workflowLabel(currentMinute.workflow_status) }}。确认纪要和待办无误后提交给组织者复核。</p>
+              </div>
+              <span class="workflow-badge" :class="workflowClass(currentMinute.workflow_status)">
+                {{ workflowLabel(currentMinute.workflow_status) }}
+              </span>
+            </div>
+            <div class="form-actions">
+              <button class="primary" :disabled="loading" @click="submitMinute">提交复核</button>
+              <button v-if="reviewFeedback && reviewFeedback.action !== 'adopted'" @click="goEditFromReview">
+                先去修改会议记录
+              </button>
+            </div>
+          </section>
+
+          <section v-if="canReviewNow" class="card review-card">
+            <div class="card-head">
+              <div>
+                <h3>人工复核</h3>
+                <p>复核结果单独落库，不覆盖 AI 结论与会议原文。</p>
+                <p class="review-identity" :class="isCurrentRecorder ? 'recorder' : 'proxy'">
+                  当前身份：{{ isCurrentRecorder ? '记录人本人（优先复核）' : '其他组织者（代复核，将记入日志）' }}
+                </p>
+              </div>
+              <div class="review-status">
+                <span>当前状态</span>
+                <span class="review-badge" :class="reviewClass(currentMinute.review_action)">
+                  {{ reviewLabel(currentMinute.review_action) }}
+                </span>
+                <small v-if="currentMinute.reviewed_at">{{ formatTime(currentMinute.reviewed_at) }}</small>
+                <small v-if="reviewerLabel">复核人：{{ reviewerLabel }}</small>
+              </div>
+            </div>
+
+            <div v-if="reviewFeedback" class="review-feedback" :class="reviewFeedback.action">
+              <div class="review-feedback-body">
+                <strong>{{ reviewFeedback.title }}</strong>
+                <p>{{ reviewFeedback.note || '未填写复核意见' }}</p>
+                <small>{{ reviewFeedback.reviewer }} · {{ formatTime(reviewFeedback.time) }}</small>
+              </div>
+              <button v-if="reviewFeedback.action !== 'adopted' && canModify(currentMinute)" class="primary small" @click="goEditFromReview">
+                去修改会议记录
+              </button>
+              <span v-else class="feedback-pass">复核通过，可按此版本归档</span>
+            </div>
+
+            <textarea v-model="reviewComment" rows="4" placeholder="填写复核意见，例如：待办负责人已确认，决议需补充范围。"></textarea>
+            <div class="review-actions">
+              <button class="primary" @click="submitReview('adopted')">采纳</button>
+              <button class="danger" @click="submitReview('rejected')">不采纳</button>
+              <button @click="submitReview('pending')">暂不处理</button>
+            </div>
+          </section>
+
+          <aside v-else-if="canReview" class="card readonly-card">
+            <h3>等待复核</h3>
+            <p>当前状态：{{ workflowLabel(currentMinute.workflow_status) }}。需由记录人本人提交后，组织者才能填写复核意见。</p>
+          </aside>
+
+          <aside v-else class="card readonly-card">
+            <h3>只读视图</h3>
+            <p>参会人只能查看本人录入的纪要；复核状态、复核意见与复核人仅记录人本人和组织者可见。组织者负责复核兜底，记录人本人负责查看和修改自己的记录。</p>
+          </aside>
+
+          <div class="form-actions bottom-actions">
+            <button @click="view = 'meetings'">返回会议记录</button>
+          </div>
+        </template>
+      </section>
+
+      <section v-show="view === 'stats'" class="view">
+        <div v-if="!stats" class="card empty-card">
+          <h2>正在加载统计数据…</h2>
+          <button @click="loadStats">重新加载</button>
+        </div>
+        <template v-if="stats">
+          <div class="stat-cards">
+            <div class="card stat-card">
+              <small>会议记录</small>
+              <strong>{{ stats.totals.meetings }}</strong>
+              <span>累计录入</span>
+            </div>
+            <div class="card stat-card">
+              <small>AI 纪要</small>
+              <strong>{{ stats.totals.minutes }}</strong>
+              <span>结构化结果</span>
+            </div>
+            <div class="card stat-card">
+              <small>对照报告</small>
+              <strong>{{ stats.totals.reports }}</strong>
+              <span>知识库检查</span>
+            </div>
+            <div class="card stat-card">
+              <small>操作日志</small>
+              <strong>{{ stats.totals.op_logs }}</strong>
+              <span>可审计记录</span>
+            </div>
+          </div>
+
+          <div class="report-grid">
+            <section class="card">
+              <h3>关键指标</h3>
+              <div v-for="item in [
+                { label: '生成成功率', value: stats.rates.generation_success },
+                { label: '复核采纳率', value: stats.rates.review_adoption },
+                { label: '待办完成率', value: stats.rates.todo_completion },
+                { label: '待办逾期率', value: stats.rates.todo_overdue },
+                { label: '知识库符合率', value: stats.rates.kb_compliance },
+                { label: '降级占比', value: stats.rates.generation_degraded }
+              ]" :key="item.label" class="metric-row">
+                <div class="metric-head">
+                  <span>{{ item.label }}</span>
+                  <strong>{{ item.value }}%</strong>
+                </div>
+                <div class="metric-track"><div class="metric-fill" :style="{ width: item.value + '%' }"></div></div>
+              </div>
+            </section>
+            <section class="card">
+              <h3>状态分布</h3>
+              <div class="dist-block">
+                <h4>纪要状态</h4>
+                <div v-for="(count, name) in stats.counts.minute_status" :key="'ms-' + name" class="dist-row">
+                  <span>{{ name }}</span><strong>{{ count }}</strong>
+                </div>
+              </div>
+              <div class="dist-block">
+                <h4>工作流</h4>
+                <div v-for="(count, name) in stats.counts.workflow_status" :key="'wf-' + name" class="dist-row">
+                  <span>{{ workflowLabel(name) }}</span><strong>{{ count }}</strong>
+                </div>
+              </div>
+              <div class="dist-block">
+                <h4>待办状态</h4>
+                <div v-for="(count, name) in stats.counts.todo_status" :key="'td-' + name" class="dist-row">
+                  <span>{{ todoLabel(name) }}</span><strong>{{ count }}</strong>
+                </div>
+              </div>
+              <div class="dist-block">
+                <h4>人工复核</h4>
+                <div v-for="(count, name) in stats.counts.review_action" :key="'ra-' + name" class="dist-row">
+                  <span>{{ reviewLabel(name) }}</span><strong>{{ count }}</strong>
+                </div>
+              </div>
+              <div class="dist-block">
+                <h4>知识库对照</h4>
+                <div v-for="(count, name) in stats.counts.kb_status" :key="'kb-' + name" class="dist-row">
+                  <span>{{ name }}</span><strong>{{ count }}</strong>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3>最近会议</h3>
+                <p>按录入时间倒序展示前 5 条。</p>
+              </div>
+              <button class="small" @click="loadStats">刷新数据</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>会议主题</th><th>纪要状态</th><th>人工复核</th></tr></thead>
+                <tbody>
+                  <tr v-for="row in stats.recent_meetings" :key="'stat-' + row.id">
+                    <td>{{ row.title }}</td>
+                    <td><span class="status-badge" :class="statusClass(row.minute_status)">{{ row.minute_status }}</span></td>
+                    <td><span class="review-badge" :class="reviewClass(row.review_action)">{{ reviewLabel(row.review_action) }}</span></td>
+                  </tr>
+                  <tr v-if="!stats.recent_meetings.length"><td colspan="3" class="empty">暂无会议记录。</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </template>
+      </section>
+
+      <section v-show="view === 'op-logs'" class="view">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>操作审计日志</h2>
+              <p>记录登录、录入、生成、提交复核、人工复核、待办变更与越权拒绝；仅组织者可查看。</p>
+            </div>
+            <button class="small" @click="loadOpLogs">刷新</button>
+          </div>
+          <div class="filter-bar">
+            <input v-model="opLogFilters.actor_id" @keyup.enter="loadOpLogs" placeholder="按账号 ID 筛选" />
+            <input v-model="opLogFilters.action" @keyup.enter="loadOpLogs" placeholder="按动作筛选，例如 HUMAN_REVIEW" />
+            <select v-model="opLogFilters.result" @change="loadOpLogs">
+              <option value="">全部结果</option>
+              <option value="SUCCESS">成功</option>
+              <option value="FAILED">失败</option>
+              <option value="DENIED">拒绝</option>
+            </select>
+            <button class="small" @click="loadOpLogs">查询</button>
+            <button class="small" @click="opLogFilters = { actor_id: '', action: '', result: '' }; loadOpLogs()">重置</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th><th>操作账号</th><th>角色</th><th>动作</th>
+                  <th>目标</th><th>结果</th><th>变更摘要</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="log in opLogs" :key="log.id">
+                  <td>{{ formatTime(log.created_at) }}</td>
+                  <td>{{ log.operator_id || '—' }}</td>
+                  <td>{{ log.operator_role || '—' }}</td>
+                  <td><strong>{{ log.action }}</strong></td>
+                  <td>{{ log.target_type }} #{{ log.target_id }}</td>
+                  <td>
+                    <span class="result-badge" :class="(log.result || '').toLowerCase()">
+                      {{ log.result }}
+                    </span>
+                  </td>
+                  <td class="evidence">{{ short(short(JSON.stringify(log.after_value || {}), 90), 90) }}</td>
+                </tr>
+                <tr v-if="!opLogs.length"><td colspan="7" class="empty">暂无匹配的审计日志。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section v-show="view === 'knowledge'" class="view">
+        <div class="panel-grid">
+          <form v-if="canEdit" class="card form-card" @submit.prevent="saveKnowledgeItem">
+            <div class="card-head">
+              <div>
+                <h2>{{ editingKbId ? '编辑知识库条目' : '新增知识库条目' }}</h2>
+                <p>条目保存后参与加权检索与对照报告；通用判定口径条目强制引用且不可删除。</p>
+              </div>
+              <span v-if="editingKbId" class="tag">编辑中</span>
+            </div>
+
+            <label>分类 <em>*</em></label>
+            <input v-model="kbForm.category" maxlength="50" list="kb-categories" placeholder="例如：待办格式规范" />
+            <datalist id="kb-categories">
+              <option value="会议记录规范"></option>
+              <option value="待办格式规范"></option>
+              <option value="公司术语表"></option>
+              <option value="通用判定口径"></option>
+            </datalist>
+
+            <label>名称 <em>*</em></label>
+            <input v-model="kbForm.title" maxlength="200" placeholder="例如：待办必须包含任务与责任人" />
+
+            <label>关键词</label>
+            <input v-model="kbForm.keywords" placeholder="多个关键词用顿号或逗号分隔，例如：待办、责任人、负责人" />
+
+            <label>判定内容 <em>*</em></label>
+            <textarea v-model="kbForm.content" rows="7" placeholder="写明该条规范如何判定，便于 AI 对照纪要给出建议。"></textarea>
+
+            <div class="form-actions">
+              <button type="submit" class="primary" :disabled="loading">{{ editingKbId ? '保存修改' : '新增条目' }}</button>
+              <button type="button" v-if="editingKbId" @click="resetKbForm">取消编辑</button>
+            </div>
+          </form>
+
+          <aside v-else class="card readonly-card">
+            <h2>只读视图</h2>
+            <p>当前账号为参会人，可查看判定口径与术语，不能新增、修改或删除知识库条目。</p>
+            <div class="readonly-tip">如需维护知识库，请先退出登录，再用组织者账号重新登录。</div>
+          </aside>
+
+          <section class="card list-card">
+            <div class="card-head">
+              <div>
+                <h2>知识库条目</h2>
+                <p>{{ knowledge.name }} · {{ knowledge.items.length }} 条 · {{ knowledge.version }}</p>
+              </div>
+              <button v-if="canEdit" @click="resetKbForm">新增条目</button>
+            </div>
+            <div v-for="group in knowledgeGroups" :key="group.category" class="kb-group">
+              <h4>{{ group.category }}<span class="group-count">{{ group.items.length }} 条</span></h4>
+              <div v-for="item in group.items" :key="item.id" class="kb-row">
+                <div class="kb-row-main">
+                  <strong>{{ item.title }}</strong>
+                  <span v-if="isForcedItem(item)" class="tag">强制引用</span>
+                  <small>{{ item.id }} · {{ (item.keywords || []).join('、') || '无关键词' }}</small>
+                  <p>{{ item.content }}</p>
+                </div>
+                <div v-if="canEdit" class="kb-row-actions">
+                  <button class="link" @click="editKnowledgeItem(item)">编辑</button>
+                  <button class="danger link" :disabled="isForcedItem(item)" @click="removeKnowledgeItem(item)">删除</button>
+                </div>
+              </div>
+            </div>
+            <p v-if="!knowledge.items.length" class="empty">知识库暂无条目。</p>
+          </section>
+        </div>
+      </section>
+
+      <section v-show="view === 'risk'" class="view">
+        <div class="risk-alert-head">
+          <div>
+            <h2>风险警报</h2>
+            <p>越权修改、登录失败与未授权访问会自动记录，按高风险等级提示。</p>
+          </div>
+          <div class="risk-head-actions">
+            <strong>未处理：{{ riskOpenCount }}</strong>
+            <button class="small" @click="loadRisks">刷新</button>
+            <button class="small danger" @click="clearRisks">清空已处理</button>
+          </div>
+        </div>
+
+        <div v-if="riskOpenCount" class="risk-warning">
+          <strong>！检测到 {{ riskOpenCount }} 条未处理风险</strong>
+          <span>请立即核对下方操作人、目标与原因，必要时停用相关账号。</span>
+        </div>
+
+        <section class="card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>时间</th><th>操作人</th><th>风险动作</th><th>目标</th><th>原因</th><th>状态</th><th>处理</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="alert in riskAlerts" :key="'risk-' + alert.id" :class="{ 'risk-row': alert.status === 'open' }">
+                  <td>{{ formatTime(alert.created_at) }}</td>
+                  <td>{{ alert.actor_name || alert.username || '未知账号' }}</td>
+                  <td><span class="risk-level">{{ alert.action }}</span></td>
+                  <td>{{ alert.target_type }} #{{ alert.target_id }}</td>
+                  <td class="evidence">{{ alert.reason }}</td>
+                  <td>
+                    <span class="review-badge" :class="alert.status === 'open' ? 'rejected' : 'adopted'">
+                      {{ alert.status === 'open' ? '未处理' : '已处理' }}
+                    </span>
+                  </td>
+                  <td class="actions">
+                    <button v-if="alert.status === 'open'" class="small" @click="resolveRisk(alert)">标记已处理</button>
+                    <button class="small danger link" @click="deleteRisk(alert)">删除</button>
+                  </td>
+                </tr>
+                <tr v-if="!riskAlerts.length"><td colspan="7" class="empty">暂无风险告警。</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section v-show="view === 'accounts'" class="view">
+        <div class="panel-grid">
+          <form class="card form-card" @submit.prevent="createUser">
+            <div class="card-head">
+              <div>
+                <h2>新增账号</h2>
+                <p>仅组织者可管理账号；演示账号可在此删除，删除后不会自动生成。</p>
+              </div>
+            </div>
+            <label>用户名 <em>*</em></label>
+            <input v-model="userForm.username" maxlength="80" placeholder="例如：wangwu" />
+            <label>姓名</label>
+            <input v-model="userForm.name" maxlength="50" placeholder="例如：王五" />
+            <label>角色</label>
+            <select v-model="userForm.role">
+              <option value="attendee">参会人（只读，可维护本人记录）</option>
+              <option value="organizer">组织者（可管理知识库、账号与风险）</option>
+            </select>
+            <label>初始密码 <em>*</em></label>
+            <input v-model="userForm.password" type="password" placeholder="至少 6 位" />
+            <div class="form-actions">
+              <button type="submit" class="primary" :disabled="loading">创建账号</button>
+            </div>
+          </form>
+
+          <section class="card list-card">
+            <div class="card-head">
+              <div>
+                <h2>账号列表</h2>
+                <p>共 {{ users.length }} 个账号 · 密码不明文存储</p>
+              </div>
+              <button class="small" @click="loadUsers">刷新</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>用户名</th><th>姓名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                  <tr v-for="user in users" :key="'user-' + user.id">
+                    <td>{{ user.username }} <small v-if="user.is_demo" class="tag">演示</small></td>
+                    <td>{{ user.name }}</td>
+                    <td>{{ user.role === 'organizer' ? '组织者' : '参会人' }}</td>
+                    <td>
+                      <span class="review-badge" :class="user.is_active ? 'adopted' : 'rejected'">
+                        {{ user.is_active ? '启用' : '停用' }}
+                      </span>
+                    </td>
+                    <td class="actions">
+                      <button class="small" :disabled="user.id === actor.id" @click="toggleUser(user)">
+                        {{ user.is_active ? '停用' : '启用' }}
+                      </button>
+                      <button class="small" @click="resetUserPassword(user)">重置密码</button>
+                      <button class="small danger link" :disabled="user.id === actor.id" @click="removeUser(user)">删除</button>
+                    </td>
+                  </tr>
+                  <tr v-if="!users.length"><td colspan="5" class="empty">暂无账号。</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <div v-if="showModal" class="modal-backdrop" @click.self="showModal = false">
+      <div class="modal">
+        <div class="modal-head">
+          <div>
+            <h3>完整逐项结论</h3>
+            <p>共 {{ currentMinute.per_item_results.length }} 项，所有结论均需人工复核。</p>
+          </div>
+          <button @click="showModal = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div v-for="(result, index) in currentMinute.per_item_results" :key="'modal-' + index" class="modal-item">
+            <span class="modal-index">{{ index + 1 }}</span>
+            <div>
+              <strong>{{ result.item }}</strong>
+              <p>{{ result.result }}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="showVersionModal" class="modal-backdrop" @click.self="showVersionModal = false">
+      <div class="modal">
+        <div class="modal-head">
+          <div>
+            <h3>历史版本与对比</h3>
+            <p>选择两个版本查看差异；报告版本仅列出当前纪要的历史报告。</p>
+          </div>
+          <button @click="showVersionModal = false">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="version-tabs">
+            <button :class="['tab', { active: compareKind === 'minute' }]" @click="switchCompareKind('minute')">纪要版本</button>
+            <button :class="['tab', { active: compareKind === 'report' }]" @click="switchCompareKind('report')">报告版本</button>
+          </div>
+
+          <template v-if="compareKind === 'minute'">
+            <div v-for="row in minuteVersions" :key="'vm-' + row.id" class="version-row">
+              <div class="version-info">
+                <strong>纪要 #{{ row.id }} · {{ formatTime(row.created_at) }}</strong>
+                <small>{{ reviewLabel(row.review_action) }} · {{ short(row.summary, 64) }}</small>
+              </div>
+              <div class="version-actions">
+                <button class="small" :class="{ primary: compareLeft === row.id }" @click="selectVersion(row.id, 'left')">设为基准</button>
+                <button class="small" :class="{ primary: compareRight === row.id }" @click="selectVersion(row.id, 'right')">设为对比</button>
+              </div>
+            </div>
+            <p v-if="!minuteVersions.length" class="hint">该会议暂无历史纪要。</p>
+          </template>
+
+          <template v-else>
+            <div v-for="row in reportVersions" :key="'vr-' + row.id" class="version-row">
+              <div class="version-info">
+                <strong>报告 #{{ row.id }} · {{ formatTime(row.created_at) }}</strong>
+                <small>共 {{ (row.items || []).length }} 条 · {{ short(row.summary, 64) }}</small>
+              </div>
+              <div class="version-actions">
+                <button class="small" :class="{ primary: compareLeft === row.id }" @click="selectVersion(row.id, 'left')">设为基准</button>
+                <button class="small" :class="{ primary: compareRight === row.id }" @click="selectVersion(row.id, 'right')">设为对比</button>
+              </div>
+            </div>
+            <p v-if="!reportVersions.length" class="hint">该纪要暂无历史对照报告。</p>
+          </template>
+
+          <div class="form-actions">
+            <button class="primary small" :disabled="loading" @click="compareVersions">开始对比</button>
+            <span class="hint">基准 #{{ compareLeft || '—' }} → 对比 #{{ compareRight || '—' }}</span>
+          </div>
+
+          <div v-if="compareResult" class="diff-result">
+            <h4>对比结果：#{{ compareResult.left.id }} → #{{ compareResult.right.id }}</h4>
+            <div class="diff-summary" :class="{ changed: compareResult.sections.summary.changed }">
+              <strong>摘要{{ compareResult.sections.summary.changed ? '已变化' : '未变化' }}</strong>
+              <p>基准：{{ compareResult.sections.summary.before }}</p>
+              <p>对比：{{ compareResult.sections.summary.after }}</p>
+            </div>
+            <template v-for="(section, name) in compareResult.sections" :key="'ds-' + name">
+            <div v-if="name !== 'summary'" class="diff-section">
+              <h5>{{ sectionLabel(name) }}</h5>
+              <p v-if="!(section.added || []).length && !(section.removed || []).length && !(section.changed || []).length" class="hint">无变化</p>
+              <div v-if="(section.added || []).length" class="diff-line added">
+                <strong>新增</strong>
+                <p v-for="(item, index) in section.added" :key="'add-' + index">{{ item }}</p>
+              </div>
+              <div v-if="(section.removed || []).length" class="diff-line removed">
+                <strong>删除</strong>
+                <p v-for="(item, index) in section.removed" :key="'del-' + index">{{ item }}</p>
+              </div>
+              <div v-if="(section.changed || []).length" class="diff-line changed">
+                <strong>修改</strong>
+                <p v-for="(item, index) in section.changed" :key="'chg-' + index">
+                  基准：{{ item.before }}<br />对比：{{ item.after }}
+                </p>
+              </div>
+            </div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="toast" class="toast">{{ toast }}</div>
+    </template>
+  </div>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>
